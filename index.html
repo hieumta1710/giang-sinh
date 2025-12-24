@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>WebGL Tree Glitter (Three.js) — Sequence</title>
+  <style>
+    html,body{height:100%;margin:0;overflow:hidden;background:#000;font-family:system-ui,-apple-system,Segoe UI,Roboto}
+    #app{position:fixed; inset:0; background:radial-gradient(1200px 800px at 70% 35%, rgba(120,140,255,.12), transparent 55%),
+                                  radial-gradient(900px 700px at 35% 65%, rgba(255,180,80,.12), transparent 55%),
+                                  linear-gradient(180deg,#050616,#01020a);}
+    canvas{display:block; width:100%; height:100%}
+    .card{
+      position:absolute; left:50%; top:42%;
+      transform:translate(-50%,-50%) scale(0.1);
+      width:min(40vw, 230px);
+      aspect-ratio: 1 / 1.25;
+      border-radius:16px; padding:9px;
+      background:linear-gradient(135deg,#ffe8b8,#ffb347);
+      box-shadow:
+        0 0 0 1px rgba(255,255,255,.14) inset,
+        0 18px 90px rgba(255,170,40,.34),
+        0 0 110px rgba(255,210,120,.24);
+      opacity:0;
+      transition: transform .32s cubic-bezier(.2,.95,.2,1), opacity .16s ease;
+      pointer-events:none;
+    }
+    .card.show{opacity:1; transform:translate(-50%,-50%) scale(1.0);}
+    .photo{width:100%;height:100%;border-radius:12px;overflow:hidden;background:#111;box-shadow:0 0 0 1px rgba(0,0,0,.25) inset;}
+    .photo img{width:100%;height:100%;object-fit:cover;display:block;opacity:1;transition:opacity .18s ease;}
+    .hint{
+      position:fixed; left:50%; bottom:16px; transform:translateX(-50%);
+      color:rgba(220,230,255,.78); font-size:13px;
+      padding:10px 12px; border-radius:999px;
+      background:rgba(10,12,30,.45); border:1px solid rgba(255,255,255,.08);
+      backdrop-filter: blur(8px); user-select:none; text-align:center;
+    }
+  </style>
+</head>
+<body>
+<div id="app">
+  <div class="card" id="card">
+    <div class="photo"><img id="img" src="img/1.jpg" alt="photo"></div>
+  </div>
+  <div class="hint">WebGL (Three.js): mượt hơn • Click/chạm để nhảy bước.</div>
+</div>
+
+<script type="module">
+/* =========================
+   Three.js (module) + Bloom
+   ========================= */
+import * as THREE from "https://unpkg.com/three@0.161.0/build/three.module.js";
+import { EffectComposer } from "https://unpkg.com/three@0.161.0/examples/jsm/postprocessing/EffectComposer.js";
+import { RenderPass } from "https://unpkg.com/three@0.161.0/examples/jsm/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "https://unpkg.com/three@0.161.0/examples/jsm/postprocessing/UnrealBloomPass.js";
+
+/* ===== DOM / slideshow ===== */
+const images = ["img/1.jpg","img/2.jpg","img/3.jpg","img/4.jpg"];
+let imgIndex = 0;
+const card = document.getElementById("card");
+const imgEl = document.getElementById("img");
+
+function showCard(show){ card.classList.toggle("show", !!show); }
+function setPhoto(i){
+  imgEl.style.opacity="0";
+  setTimeout(()=>{
+    imgEl.src = images[i];
+    imgEl.onload = ()=> imgEl.style.opacity="1";
+  }, 90);
+}
+
+/* ===== Timeline (fast) ===== */
+const HOLD_TREE_MS      = 900;
+const BURST_OUT_MS      = 720;
+const HOLD_PHOTO_MS     = 1200;
+const BURST_NEXT_MS     = 650;
+const RETURN_TREE_MS    = 1000;
+
+const State = { TREE:"TREE", BURST_OUT:"BURST_OUT", PHOTO:"PHOTO", BURST_NEXT:"BURST_NEXT", RETURN_TREE:"RETURN_TREE" };
+let state = State.TREE, stateT = 0;
+
+/* ===== Scene ===== */
+const app = document.getElementById("app");
+const renderer = new THREE.WebGLRenderer({ antialias:true, alpha:true, powerPreference:"high-performance" });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio||1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setClearColor(0x000000, 0);
+app.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth/window.innerHeight, 0.01, 100);
+camera.position.set(0,0,3.2);
+
+/* Postprocessing Bloom */
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth, window.innerHeight),
+  1.0,  // strength
+  0.25, // radius
+  0.08  // threshold
+);
+composer.addPass(bloom);
+
+/* ===== Helpers ===== */
+const tmpV = new THREE.Vector3();
+function clamp01(x){ return Math.max(0, Math.min(1, x)); }
+function lerp(a,b,t){ return a + (b-a)*t; }
+
+/* ===== Build TREE points in 2D then map to 3D plane =====
+   We'll create a point cloud with targets on a "tree silhouette".
+*/
+function buildTreeTargets(count){
+  const targets = new Float32Array(count*3);
+  const colors  = new Float32Array(count*3);
+
+  // tree bounds (normalized in 2D)
+  // x in [-1,1], y in [-1,1] (we'll scale later)
+  function insideTree(x,y){
+    // triangle-ish with scallops
+    // map y [-1,1] where top=-1, bottom=1
+    const yy = (y+1)/2; // 0..1
+    const halfWidth = 0.10 + yy*0.55; // wider towards bottom
+    if(Math.abs(x) > halfWidth) return false;
+    if(yy < 0.05 || yy > 0.92) return false;
+
+    // scallop cuts to shape pine layers
+    const layers = 6;
+    for(let i=0;i<layers;i++){
+      const ly = 0.18 + i*0.11;
+      const dy = Math.abs(yy - ly);
+      const cut = 0.045;
+      if(dy < cut){
+        // create a little inward notch
+        const notch = 0.18 + i*0.05;
+        if(Math.abs(x) < notch) return false;
+      }
+    }
+    return true;
+  }
+
+  // sample points
+  let filled = 0;
+  let tries = 0;
+  while(filled < count && tries < count*80){
+    tries++;
+    const x = (Math.random()*2-1);
+    const y = (Math.random()*2-1);
+    if(!insideTree(x,y)) continue;
+
+    // map to 3D plane
+    // tree centered slightly up
+    const px = x * 0.85;
+    const py = (y * 0.95) + 0.35;
+    const pz = (Math.random()*2-1) * 0.06; // depth thickness
+
+    const i3 = filled*3;
+    targets[i3+0]=px;
+    targets[i3+1]=py;
+    targets[i3+2]=pz;
+
+    // gold/red ornaments
+    const isRed = Math.random() < 0.11;
+    const col = new THREE.Color();
+    if(isRed){
+      col.setHSL(0.98, 1.0, 0.62);
+    } else {
+      col.setHSL(0.12 + Math.random()*0.06, 1.0, 0.62 + Math.random()*0.10);
+    }
+    colors[i3+0]=col.r; colors[i3+1]=col.g; colors[i3+2]=col.b;
+
+    filled++;
+  }
+
+  // topper diamond at top
+  for(let k=0;k<Math.min(120, count);k++){
+    const i = (k*97) % count;
+    const i3 = i*3;
+    targets[i3+0] = (Math.random()*2-1)*0.06;
+    targets[i3+1] = 1.10 + (Math.random()*2-1)*0.04;
+    targets[i3+2] = (Math.random()*2-1)*0.04;
+    const col = new THREE.Color().setHSL(0.12, 1.0, 0.72);
+    colors[i3+0]=col.r; colors[i3+1]=col.g; colors[i3+2]=col.b;
+  }
+
+  // trunk sprinkle
+  for(let k=0;k<Math.min(220, count);k++){
+    const i = (k*131) % count;
+    const i3 = i*3;
+    targets[i3+0] = (Math.random()*2-1)*0.10;
+    targets[i3+1] = -0.35 + (Math.random()*2-1)*0.08;
+    targets[i3+2] = (Math.random()*2-1)*0.04;
+  }
+
+  return {targets, colors};
+}
+
+/* ===== Particle system ===== */
+const COUNT = Math.min(12000, Math.max(6000, Math.floor((innerWidth*innerHeight)/85)));
+const {targets: treeTargets, colors: baseColors} = buildTreeTargets(COUNT);
+
+const positions = new Float32Array(COUNT*3);
+const velocities = new Float32Array(COUNT*3);
+const targetA = new Float32Array(COUNT*3); // current targets
+const sizes = new Float32Array(COUNT);
+
+function resetToRing(i){
+  // spawn around a ring (vortex)
+  const a = Math.random()*Math.PI*2;
+  const r = 1.1 + Math.random()*0.6;
+  const x = Math.cos(a)*r;
+  const y = Math.sin(a)*r*0.75 + 0.45;
+  const z = (Math.random()*2-1)*0.10;
+
+  const i3=i*3;
+  positions[i3+0]=x; positions[i3+1]=y; positions[i3+2]=z;
+  velocities[i3+0]=(Math.random()-0.5)*0.25;
+  velocities[i3+1]=(Math.random()-0.5)*0.25;
+  velocities[i3+2]=(Math.random()-0.5)*0.12;
+  sizes[i]= 2.0 + Math.random()*3.0;
+}
+
+for(let i=0;i<COUNT;i++){
+  resetToRing(i);
+  // initial targets = tree
+  targetA[i*3+0]=treeTargets[i*3+0];
+  targetA[i*3+1]=treeTargets[i*3+1];
+  targetA[i*3+2]=treeTargets[i*3+2];
+}
+
+/* Geometry */
+const geo = new THREE.BufferGeometry();
+geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+geo.setAttribute("aColor", new THREE.BufferAttribute(baseColors, 3));
+geo.setAttribute("aSize", new THREE.BufferAttribute(sizes, 1));
+
+/* Material (shader points: additive + soft sprite) */
+const mat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  uniforms: {
+    uTime: { value: 0 },
+    uSizeScale: { value: 1.0 },
+  },
+  vertexShader: `
+    uniform float uTime;
+    uniform float uSizeScale;
+    attribute vec3 aColor;
+    attribute float aSize;
+    varying vec3 vColor;
+    void main(){
+      vColor = aColor;
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      float size = aSize * uSizeScale * (1.0 / max(0.35, -mv.z));
+      gl_PointSize = size * 12.0; // base scale
+      gl_Position = projectionMatrix * mv;
+    }
+  `,
+  fragmentShader: `
+    varying vec3 vColor;
+    void main(){
+      // soft circular sprite
+      vec2 uv = gl_PointCoord.xy - 0.5;
+      float d = length(uv);
+      float a = smoothstep(0.5, 0.10, d);
+      // bright core
+      float core = smoothstep(0.25, 0.0, d);
+      vec3 col = vColor * (0.85 + core*0.9);
+      gl_FragColor = vec4(col, a);
+    }
+  `,
+});
+
+const points = new THREE.Points(geo, mat);
+scene.add(points);
+
+/* ===== Modes / Targets ===== */
+function setTargetsTree(){
+  targetA.set(treeTargets);
+}
+function setTargetsOrbit(time){
+  // orbit ring around photo center
+  const cx = 0.0;
+  const cy = 0.35;
+  const baseR = 0.65;
+  for(let i=0;i<COUNT;i++){
+    const a = (i/COUNT)*Math.PI*2 + time*0.9;
+    const wob = Math.sin(i*0.05 + time*2.0) * 0.10;
+    const r = baseR + wob;
+    const x = cx + Math.cos(a)*r;
+    const y = cy + Math.sin(a)*r*0.72;
+    const z = Math.sin(a*2.0 + time) * 0.08;
+    const i3=i*3;
+    targetA[i3+0]=x;
+    targetA[i3+1]=y;
+    targetA[i3+2]=z;
+  }
+}
+function explode(strength=1.0){
+  const cx = 0.0, cy = 0.35, cz = 0.0;
+  for(let i=0;i<COUNT;i++){
+    const i3=i*3;
+    const dx = positions[i3+0]-cx;
+    const dy = positions[i3+1]-cy;
+    const dz = positions[i3+2]-cz;
+    const len = Math.sqrt(dx*dx+dy*dy+dz*dz) || 1.0;
+    const k = (0.8 + Math.random()*1.6) * strength;
+    velocities[i3+0] += (dx/len)*k + (Math.random()-0.5)*0.7;
+    velocities[i3+1] += (dy/len)*k + (Math.random()-0.5)*0.7;
+    velocities[i3+2] += (dz/len)*k + (Math.random()-0.5)*0.35;
+  }
+}
+
+/* ===== State machine ===== */
+function goto(s){
+  state=s; stateT=0;
+  if(state===State.TREE){
+    showCard(false);
+    setTargetsTree();
+    bloom.strength = 1.05;
+  }
+  if(state===State.BURST_OUT){
+    showCard(false);
+    explode(1.35);
+    bloom.strength = 1.35;
+  }
+  if(state===State.PHOTO){
+    showCard(true);
+    bloom.strength = 1.55;
+  }
+  if(state===State.BURST_NEXT){
+    showCard(false);
+    explode(1.55);
+    bloom.strength = 1.65;
+  }
+  if(state===State.RETURN_TREE){
+    showCard(false);
+    explode(0.85);
+    setTargetsTree();
+    bloom.strength = 1.20;
+  }
+}
+function advance(){
+  if(state===State.TREE) goto(State.BURST_OUT);
+  else if(state===State.BURST_OUT) goto(State.PHOTO);
+  else if(state===State.PHOTO){
+    if(imgIndex < images.length-1) goto(State.BURST_NEXT);
+    else goto(State.RETURN_TREE);
+  } else if(state===State.BURST_NEXT) goto(State.PHOTO);
+  else if(state===State.RETURN_TREE) goto(State.TREE);
+}
+window.addEventListener("pointerdown", advance);
+
+goto(State.TREE);
+
+/* ===== Animation ===== */
+let last = performance.now();
+function tick(now){
+  const dt = Math.min(33, now-last);
+  last = now;
+  const time = now*0.001;
+  mat.uniforms.uTime.value = time;
+
+  // auto timeline
+  stateT += dt;
+  if(state===State.TREE && stateT>HOLD_TREE_MS){
+    goto(State.BURST_OUT);
+  } else if(state===State.BURST_OUT){
+    setTargetsOrbit(time);
+    if(stateT>BURST_OUT_MS){
+      setPhoto(imgIndex);
+      showCard(true);
+      goto(State.PHOTO);
+    }
+  } else if(state===State.PHOTO){
+    setTargetsOrbit(time);
+    if(stateT>(HOLD_PHOTO_MS)){
+      if(imgIndex < images.length-1) goto(State.BURST_NEXT);
+      else goto(State.RETURN_TREE);
+    }
+  } else if(state===State.BURST_NEXT){
+    setTargetsOrbit(time);
+    if(stateT>BURST_NEXT_MS){
+      imgIndex++;
+      setPhoto(imgIndex);
+      goto(State.PHOTO);
+    }
+  } else if(state===State.RETURN_TREE){
+    if(stateT>RETURN_TREE_MS){
+      imgIndex = 0;
+      setPhoto(imgIndex);
+      goto(State.TREE);
+    }
+  }
+
+  // physics: swirl + spring to targets
+  const swirl = (state===State.TREE || state===State.RETURN_TREE) ? 0.35 : 0.62;
+  const pull  = (state===State.TREE) ? 2.8 : (state===State.PHOTO ? 3.2 : 2.0);
+
+  for(let i=0;i<COUNT;i++){
+    const i3=i*3;
+
+    // swirl around center (y-up)
+    const cx=0.0, cy=0.35;
+    const sx = positions[i3+0]-cx;
+    const sy = positions[i3+1]-cy;
+    velocities[i3+0] += (-sy) * swirl * 0.0022;
+    velocities[i3+1] += ( sx) * swirl * 0.0022;
+
+    // spring to target
+    const dx = targetA[i3+0]-positions[i3+0];
+    const dy = targetA[i3+1]-positions[i3+1];
+    const dz = targetA[i3+2]-positions[i3+2];
+    velocities[i3+0] += dx * 0.0026 * pull;
+    velocities[i3+1] += dy * 0.0026 * pull;
+    velocities[i3+2] += dz * 0.0026 * pull;
+
+    // tiny noise shimmer
+    velocities[i3+0] += (Math.random()-0.5)*0.006;
+    velocities[i3+1] += (Math.random()-0.5)*0.006;
+    velocities[i3+2] += (Math.random()-0.5)*0.003;
+
+    // damping
+    velocities[i3+0] *= 0.86;
+    velocities[i3+1] *= 0.86;
+    velocities[i3+2] *= 0.86;
+
+    // integrate
+    positions[i3+0] += velocities[i3+0];
+    positions[i3+1] += velocities[i3+1];
+    positions[i3+2] += velocities[i3+2];
+
+    // wrap if too far
+    if(Math.abs(positions[i3+0])>2.3 || Math.abs(positions[i3+1])>2.0){
+      resetToRing(i);
+      if(state===State.TREE || state===State.RETURN_TREE){
+        targetA[i3+0]=treeTargets[i3+0];
+        targetA[i3+1]=treeTargets[i3+1];
+        targetA[i3+2]=treeTargets[i3+2];
+      }
+    }
+  }
+
+  geo.attributes.position.needsUpdate = true;
+
+  // Slight camera breathing
+  camera.position.x = Math.sin(time*0.08)*0.03;
+  camera.position.y = Math.sin(time*0.07)*0.02;
+  camera.lookAt(0,0.35,0);
+
+  composer.render();
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+/* ===== Resize ===== */
+function onResize(){
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio||1, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  camera.aspect = window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  composer.setSize(window.innerWidth, window.innerHeight);
+}
+window.addEventListener("resize", onResize);
+</script>
+</body>
+</html>
